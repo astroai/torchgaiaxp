@@ -37,6 +37,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/astroai/torchgaiaxp"
 Repository = "https://github.com/astroai/torchgaiaxp"
+Documentation = "https://github.com/astroai/torchgaiaxp/blob/main/docs/usage.md"
 
 [project.optional-dependencies]
 epoch = ["h5py>=3.10", "astropy>=6"]
