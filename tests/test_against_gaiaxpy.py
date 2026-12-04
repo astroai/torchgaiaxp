@@ -1,4 +1,4 @@
-"""Parity with GaiaXPy 2.2+ (skipped when GaiaXPy is not installed)."""
+"""DR3 numerical parity with GaiaXPy 3.0 (skipped when GaiaXPy is absent)."""
 
 from __future__ import annotations
 
@@ -31,6 +31,36 @@ def test_native_design_matches_gaiaxpy(sampling):
             ours.design[i].T.numpy(), ref, rtol=0, atol=1e-12 * abs(ref).max()
         )
         np.testing.assert_allclose(ours.merge[i].numpy(), merge[b])
+
+
+@pytest.mark.parametrize("release", ["dr3", "dr4"])
+def test_packaged_default_design_matches_gaiaxpy(release):
+    build = getattr(_cal, "__generate_xp_matrices_and_merge")
+    dispatcher = gaiaxpy.core.config_dispatcher.CalibratorDispatcher()
+    config = dispatcher.build(sampling=None, release=release, basis_type="basic")
+    matrices, merge, grid = build(None, config, release=release)
+    design = XPDesign.default(release=release)
+    np.testing.assert_array_equal(design.grid.numpy(), grid)
+    for i, band in enumerate(("bp", "rp")):
+        expected = matrices[band].get_design_matrix().T
+        actual = design.design[i].numpy()
+        np.testing.assert_array_equal(actual[:, :expected.shape[1]], expected)
+        np.testing.assert_array_equal(actual[:, expected.shape[1]:], 0.0)
+        np.testing.assert_array_equal(design.merge[i].numpy(), merge[band])
+
+
+@pytest.mark.parametrize("release", ["dr3", "dr4"])
+def test_error_correction_factors_match_gaiaxpy_for_missing_g(release):
+    import pandas as pd
+    from gaiaxpy.error_correction.error_corrector import ErrorCorrector
+
+    from torchgaiaxp.photometry import correction_factors
+
+    label = f"{release.upper()}_SdssStd"
+    magnitudes = torch.tensor([-torch.inf, 8.4, 15.7, torch.inf, torch.nan], dtype=torch.float64)
+    expected = ErrorCorrector(release)._get_correction_array(pd.Series(magnitudes.numpy()), label)
+    actual = correction_factors(label, magnitudes, release=release)
+    np.testing.assert_allclose(actual.numpy(), expected, rtol=1e-12, atol=0.0)
 
 
 @pytest.mark.parametrize("truncation", [False, True])
@@ -113,6 +143,21 @@ def test_generate_every_system(system):
             )
 
 
+def test_generate_accepts_gaiaxpy_photometric_system_members(batch):
+    name = "DR3_SDSS_Std"
+    member = getattr(gaiaxpy.PhotometricSystem, name)
+    data = frame(batch)
+    expected = tg.generate(data, photometric_system=name)
+    result = tg.generate(data, photometric_system=member)
+    np.testing.assert_array_equal(result.columns, expected.columns)
+    np.testing.assert_allclose(result.to_numpy(), expected.to_numpy(), rtol=0, atol=0)
+
+    xp = _xp(batch)
+    tensor_result = xp.generate((member, "DR3_JKC_Std", name))
+    assert tuple(tensor_result) == (name, "DR3_JKC_Std")
+    np.testing.assert_array_equal(tensor_result[name]["mag"], xp.generate(name)[name]["mag"])
+
+
 @pytest.mark.parametrize(
     "system,legacy",
     [
@@ -184,16 +229,18 @@ def test_dispersion_conversions():
     from gaiaxpy import pwl_range, pwl_to_wl, wl_range, wl_to_pwl
 
     for band in ("bp", "rp"):
-        x = np.linspace(-2, 62, 50)
+        # GaiaXPy 3.0 limits interpolation to each band's tabulated domain.
+        ref_pwl_range = pwl_range(band, "dr3")
+        ref_wl_range = wl_range(band, "dr3")
+        x = np.linspace(*ref_pwl_range, 50)
         np.testing.assert_allclose(
             tg.pwl_to_wl(band, x, release="dr3").numpy(), pwl_to_wl(band, x, "dr3"), rtol=1e-12
         )
-        wl = np.linspace(300, 1100, 50)
+        wl = np.linspace(*ref_wl_range, 50)
         np.testing.assert_allclose(
             tg.wl_to_pwl(band, wl, release="dr3").numpy(), wl_to_pwl(band, wl, "dr3"), rtol=1e-12
         )
         np.testing.assert_allclose(
-            tg.pwl_range(band, release="dr3"), pwl_range(band, "dr3"), rtol=1e-12
+            tg.pwl_range(band, release="dr3"), ref_pwl_range, rtol=1e-12
         )
-        ref_range = wl_range(band, "dr3")
-        np.testing.assert_allclose(tg.wl_range(band, release="dr3"), [ref_range.low, ref_range.high])
+        np.testing.assert_allclose(tg.wl_range(band, release="dr3"), ref_wl_range)
