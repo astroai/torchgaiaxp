@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .io import write_fits, write_votable
+from .io import (
+    _FITS_CORRECTED,
+    _INPUT_CORRECTED,
+    _KNOWN_ARRAY_COLUMNS,
+    _csv_metadata_path,
+    _is_corrected,
+    _is_missing_scalar,
+    write_fits,
+    write_votable,
+)
+
+_PARQUET_CHUNK_ROWS = 4096
 
 _SUPPORTED_FORMATS = {
     "csv": "csv",
@@ -49,16 +62,24 @@ def _check_overwrite(path: Path, overwrite: bool) -> None:
         raise FileExistsError(f"Output file already exists and overwrite=False: {path}")
 
 
+def _resolve_output_target(path: Path, root: Path) -> Path:
+    resolved = path.resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise ValueError(f"Output file must be within output_path {root}: {path}")
+    return resolved
+
+
 def _is_array_cell(val) -> bool:
     return isinstance(val, (np.ndarray, list, tuple))
 
 
-def _format_cell_csv(val) -> str:
-    if val is None or (isinstance(val, float) and np.isnan(val)):
+def _format_cell_csv(val, *, missing_array_value: str) -> str:
+    if _is_missing_scalar(val):
         return ""
     if _is_array_cell(val):
-        arr = np.asarray(val)
-        return '"[' + ", ".join(repr(float(x)) if np.isfinite(x) else "nan" for x in arr.reshape(-1)) + ']"'
+        flat = np.asarray(val).reshape(-1)
+        values = (repr(float(x)) if np.isfinite(x) else missing_array_value for x in flat)
+        return '"[' + ", ".join(values) + ']"'
     if isinstance(val, (bool, np.bool_)):
         return "True" if val else "False"
     if isinstance(val, (int, np.integer)):
@@ -72,9 +93,10 @@ def _format_cell_csv(val) -> str:
 
 
 def _ecsv_datatype(series) -> tuple[str, str | None]:
-    vals = series.tolist()
-    sample = next((v for v in vals if v is not None and not (isinstance(v, float) and np.isnan(v))), None)
-    if _is_array_cell(sample):
+    sample = next((v for v in series if not _is_missing_scalar(v)), None)
+    if _is_array_cell(sample) or (
+        sample is None and str(getattr(series, "name", "")).lower() in _KNOWN_ARRAY_COLUMNS
+    ):
         return "string", "json"
     dt = np.asarray(series).dtype
     if dt.kind in ("i", "u"):
@@ -109,54 +131,112 @@ def _write_csv_or_ecsv(
             for mk, mv in meta.items():
                 lines.append(f"#   {mk}: {json.dumps(mv, default=lambda o: np.asarray(o).tolist())}")
         lines.append("# delimiter: ','")
-    col_lists = [df[c].tolist() for c in df.columns]
     lines.append(",".join(str(c) for c in df.columns))
-    for i in range(len(df)):
-        lines.append(",".join(_format_cell_csv(col[i]) for col in col_lists))
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    missing_array_value = "null" if is_ecsv else "nan"
+    with path.open("w", encoding="utf-8") as stream:
+        stream.write("\n".join(lines) + "\n")
+        for row in df.itertuples(index=False, name=None):
+            cells = (_format_cell_csv(value, missing_array_value=missing_array_value) for value in row)
+            stream.write(",".join(cells) + "\n")
     return path
 
 
-def _write_parquet_output(df, path: Path, *, metadata: dict | None = None) -> Path:
-    cols: dict[str, pa.Array] = {}
-    for c in df.columns:
-        vals = df[c].tolist()
-        sample = next((v for v in vals if v is not None and not (isinstance(v, float) and np.isnan(v))), None)
-        if _is_array_cell(sample):
-            rows = [
-                None if (v is None or (isinstance(v, float) and np.isnan(v))) else np.asarray(v, np.float64).tolist()
-                for v in vals
-            ]
-            cols[c] = pa.array(rows, type=pa.list_(pa.float64()))
+def _chunk_to_list_array(values) -> pa.ListArray:
+    n = len(values)
+    offsets = np.empty(n + 1, dtype=np.int32)
+    offsets[0] = 0
+    parts: list[np.ndarray] = []
+    null_mask = np.zeros(n, dtype=np.bool_)
+    pos = 0
+    for i, v in enumerate(values):
+        if _is_missing_scalar(v):
+            null_mask[i] = True
         else:
-            cols[c] = pa.array(df[c])
+            arr = np.asarray(v, dtype=np.float64).reshape(-1)
+            parts.append(arr)
+            pos += arr.size
+        offsets[i + 1] = pos
+    flat = np.concatenate(parts) if parts else np.empty(0, dtype=np.float64)
+    mask = pa.array(null_mask) if null_mask.any() else None
+    return pa.ListArray.from_arrays(
+        pa.array(offsets, type=pa.int32()),
+        pa.array(flat, type=pa.float64()),
+        mask=mask,
+    )
+
+
+def _write_parquet_output(df, path: Path, *, metadata: dict | None = None) -> Path:
+    array_cols: set = set()
+    scalar_arrays: dict = {}
+    fields: list[pa.Field] = []
+    for c in df.columns:
+        series = df[c]
+        sample = next((v for v in series if not _is_missing_scalar(v)), None)
+        if _is_array_cell(sample) or (
+            sample is None and str(c).lower() in _KNOWN_ARRAY_COLUMNS
+        ):
+            array_cols.add(c)
+            fields.append(pa.field(str(c), pa.list_(pa.float64())))
+        else:
+            arr = pa.array(series)
+            scalar_arrays[c] = arr
+            fields.append(pa.field(str(c), arr.type))
+
     meta_dict = dict(getattr(df, "attrs", {}))
     if metadata:
         meta_dict.update(metadata)
-    table = pa.table(cols)
+    table_meta = None
     if meta_dict:
-        table = table.replace_schema_metadata(
-            {"gaiaxpy_metadata": json.dumps(meta_dict, default=lambda o: np.asarray(o).tolist()).encode("utf-8")}
-        )
-    pq.write_table(table, path, compression="zstd")
+        table_meta = {
+            "gaiaxpy_metadata": json.dumps(meta_dict, default=lambda o: np.asarray(o).tolist()),
+        }
+        if "sampling" in meta_dict:
+            table_meta["positions"] = json.dumps(meta_dict["sampling"])
+    schema = pa.schema(fields, metadata=table_meta)
+
+    n_rows = len(df)
+    if n_rows == 0:
+        empty_cols = [
+            pa.array([], type=pa.list_(pa.float64())) if c in array_cols else scalar_arrays[c]
+            for c in df.columns
+        ]
+        pq.write_table(pa.Table.from_arrays(empty_cols, schema=schema), path, compression="zstd")
+        return path
+
+    with pq.ParquetWriter(path, schema, compression="zstd") as writer:
+        for start in range(0, n_rows, _PARQUET_CHUNK_ROWS):
+            stop = min(start + _PARQUET_CHUNK_ROWS, n_rows)
+            chunk_cols = [
+                _chunk_to_list_array(df[c].iloc[start:stop])
+                if c in array_cols
+                else scalar_arrays[c].slice(start, stop - start)
+                for c in df.columns
+            ]
+            writer.write_table(pa.Table.from_arrays(chunk_cols, schema=schema))
     return path
 
 
 def _write_avro_output(df, path: Path, *, metadata: dict | None = None) -> Path:
+    import pandas as pd
+
     try:
         import fastavro
     except ImportError as exc:
         raise ImportError("fastavro is required for output_format='avro': pip install fastavro") from exc
+    def is_missing(value):
+        return value is None or value is pd.NA or value is pd.NaT or (
+            isinstance(value, (float, np.floating)) and math.isnan(value)
+        )
+
     fields = []
-    col_lists: list[tuple[str, list]] = []
-    for c in df.columns:
-        vals = df[c].tolist()
-        col_lists.append((str(c), vals))
-        sample = next((v for v in vals if v is not None and not (isinstance(v, float) and np.isnan(v))), None)
-        if c == "source_id" or isinstance(sample, (int, np.integer)):
-            ftype: object = ["null", "long"]
-        elif isinstance(sample, (bool, np.bool_)) or "_within_range_" in c:
-            ftype = ["null", "boolean"]
+    names = list(map(str, df.columns))
+    for c, column in zip(names, df.columns):
+        series = df[column]
+        sample = next((v for v in series if not is_missing(v)), None)
+        if isinstance(sample, (bool, np.bool_)) or series.dtype.kind == "b" or "_within_range_" in c:
+            ftype: object = ["null", "boolean"]
+        elif c == "source_id" or isinstance(sample, (int, np.integer)):
+            ftype = ["null", "long"]
         elif _is_array_cell(sample):
             ftype = ["null", {"type": "array", "items": "double"}]
         elif isinstance(sample, (float, np.floating)):
@@ -165,48 +245,64 @@ def _write_avro_output(df, path: Path, *, metadata: dict | None = None) -> Path:
             ftype = ["null", "string"]
         fields.append({"name": str(c), "type": ftype})
     schema = {"type": "record", "name": "GaiaXPOutput", "fields": fields}
-    records = []
-    for i in range(len(df)):
-        rec = {}
-        for c, vals in col_lists:
-            v = vals[i]
-            if v is None or (isinstance(v, float) and np.isnan(v)):
-                rec[c] = None
-            elif _is_array_cell(v):
-                rec[c] = [float(x) for x in np.asarray(v).reshape(-1)]
-            elif isinstance(v, (np.integer,)) or (c == "source_id" and isinstance(v, (int, float))):
-                rec[c] = int(v)
-            elif isinstance(v, (np.floating,)):
-                rec[c] = float(v)
-            elif isinstance(v, (np.bool_,)):
-                rec[c] = bool(v)
-            else:
-                rec[c] = v
-        records.append(rec)
+
+    def records():
+        for row in df.itertuples(index=False, name=None):
+            rec = {}
+            for c, v in zip(names, row):
+                if is_missing(v):
+                    rec[c] = None
+                elif isinstance(v, (bool, np.bool_)):
+                    rec[c] = bool(v)
+                elif _is_array_cell(v):
+                    rec[c] = [float(x) for x in np.asarray(v).reshape(-1)]
+                elif isinstance(v, np.integer) or (c == "source_id" and isinstance(v, (int, float))):
+                    rec[c] = int(v)
+                elif isinstance(v, np.floating):
+                    rec[c] = float(v)
+                else:
+                    rec[c] = v
+            yield rec
+
     meta = {k: json.dumps(v, default=lambda o: np.asarray(o).tolist()) for k, v in (metadata or {}).items()}
     with open(path, "wb") as handle:
-        fastavro.writer(handle, schema, records, metadata=meta or None)
+        fastavro.writer(handle, schema, records(), metadata=meta or None)
     return path
 
 
 def write_output(
     df,
-    output_path: str | Path = ".",
-    output_file: str = "output_spectra",
+    output_path: str | Path | None = None,
+    output_file: str | Path = "output_spectra",
     output_format: str | None = None,
     *,
     sampling=None,
     metadata: dict | None = None,
     overwrite: bool = True,
 ) -> Path:
-    """Write calibrated/converted spectra or photometry DataFrame in GaiaXPy formats."""
+    """Write GaiaXPy-style tables and preserve mean-spectrum correction metadata.
+
+    CSV stores release and correction state in ``<stem>_metadata.csv``. FITS
+    stores the correction flag as ``GXPCORR``. Other formats embed the
+    ``torchgaiaxp.input_corrected`` metadata key.
+
+    ``output_path`` bounds the table and its companions. By default, relative
+    filenames are written under the current directory and an absolute filename
+    selects its own destination directory.
+    """
     fmt = standardise_output_format(output_format, default="ecsv")
     ext = _EXTENSIONS[fmt]
-    out_dir = Path(output_path)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    stem = Path(output_file).name
-    target = out_dir / (stem if stem.lower().endswith(ext) else f"{stem}{ext}")
-    _check_overwrite(target, overwrite)
+    filename = Path(output_file)
+    if not filename.name:
+        raise ValueError("output_file must name an output file")
+    out_dir = Path(output_path) if output_path is not None else Path(".")
+    if output_path is None and filename.is_absolute():
+        out_dir = filename.parent
+    root = out_dir.resolve()
+    base = out_dir / filename
+    target = base if base.name.lower().endswith(ext) else base.with_name(f"{base.name}{ext}")
+    destination = _resolve_output_target(target, root)
+    _check_overwrite(destination, overwrite)
 
     meta = dict(getattr(df, "attrs", {}))
     if metadata:
@@ -214,18 +310,54 @@ def write_output(
     if sampling is not None:
         meta["sampling"] = np.asarray(sampling).tolist()
 
-    if fmt in ("csv", "ecsv"):
-        return _write_csv_or_ecsv(df, target, is_ecsv=(fmt == "ecsv"), metadata=meta)
-    if fmt == "parquet":
-        return _write_parquet_output(df, target, metadata=meta)
-    if fmt == "fits":
+    sampling_values = meta.get("sampling")
+    metadata_target = sampling_target = None
+    if fmt == "csv":
+        metadata_path = _csv_metadata_path(target)
+        rows = []
+        if "data_release" in meta:
+            rows.append(("data_release", str(meta["data_release"]), "string"))
+        if _INPUT_CORRECTED in meta:
+            rows.append((_INPUT_CORRECTED, json.dumps(_is_corrected(meta[_INPUT_CORRECTED])), "boolean"))
+        if rows or metadata_path.exists():
+            metadata_target = _resolve_output_target(metadata_path, root)
+            _check_overwrite(metadata_target, overwrite)
+        if sampling_values is not None:
+            sampling_path = target.with_name(f"{target.stem}_sampling.csv")
+            sampling_target = _resolve_output_target(sampling_path, root)
+            _check_overwrite(sampling_target, overwrite)
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if fmt == "csv":
+        _write_csv_or_ecsv(df, destination, is_ecsv=False)
+        if metadata_target is not None:
+            with metadata_target.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["field", "value", "type"])
+                writer.writerows(rows)
+        if sampling_target is not None:
+            with sampling_target.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["pos"])
+                writer.writerow([str(tuple(np.atleast_1d(sampling_values).tolist()))])
+    elif fmt == "ecsv":
+        _write_csv_or_ecsv(df, destination, is_ecsv=True, metadata=meta)
+    elif fmt == "parquet":
+        _write_parquet_output(df, destination, metadata=meta)
+    elif fmt == "fits":
         hdr = {}
         if "data_type" in meta:
             hdr["DATATYPE"] = str(meta["data_type"])
         if "data_release" in meta:
             hdr["RELEASE"] = str(meta["data_release"])
-        return write_fits(df, target, header=hdr or None, overwrite=overwrite)
-    if fmt == "votable":
+        if _INPUT_CORRECTED in meta:
+            hdr[_FITS_CORRECTED] = _is_corrected(meta[_INPUT_CORRECTED])
+        if sampling_values is not None:
+            hdr["SAMPLING"] = str(tuple(np.atleast_1d(sampling_values).tolist()))
+        write_fits(df, destination, header=hdr or None, overwrite=overwrite)
+    elif fmt == "votable":
         params = {k: json.dumps(v, default=lambda o: np.asarray(o).tolist()) for k, v in meta.items()}
-        return write_votable(df, target, params=params, overwrite=overwrite)
-    return _write_avro_output(df, target, metadata=meta)
+        write_votable(df, destination, params=params, overwrite=overwrite)
+    else:
+        _write_avro_output(df, destination, metadata=meta)
+    return destination if ".." in target.parts else target
